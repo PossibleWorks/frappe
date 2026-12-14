@@ -64,6 +64,19 @@ class TestGlobalSearch(IntegrationTestCase):
 			in results[0].content
 		)
 
+	def test_search_drops_unreadable_hit_without_message(self):
+		frappe.get_doc(
+			doctype="Event", subject="Board meeting agenda", event_type="Private", starts_on=now_datetime()
+		).insert()
+		global_search.sync_global_search()
+		frappe.clear_messages()
+
+		with self.set_user("test@example.com"):
+			results = global_search.search("agenda")
+
+		self.assertEqual(results, [])
+		self.assertEqual(frappe.get_message_log(), [])
+
 	def test_update_doc(self):
 		self.insert_test_events()
 		test_subject = "testing global search"
@@ -199,9 +212,49 @@ class TestGlobalSearch(IntegrationTestCase):
 		global_search.update_global_search_for_all_web_pages()
 		global_search.sync_global_search()
 		frappe.db.commit()
-		results = global_search.web_search("company")
-		self.assertTrue("About" in results[0].content)
+		results = global_search.web_search("login")
+		self.assertTrue("login" in results[0].content)
 		results = global_search.web_search(
 			text="company", scope='manufacturing" UNION ALL SELECT 1,2,3,4,doctype from __global_search'
 		)
 		self.assertTrue(results == [])
+
+	def test_web_search_bounds(self):
+		from unittest.mock import patch
+
+		with patch.object(frappe.db, "multisql", return_value=[]) as m:
+			global_search.web_search("&".join(["a"] * 50), limit=10**6)
+			self.assertEqual(m.call_count, 1)
+			self.assertLessEqual(m.call_args.kwargs["values"]["limit"], 100)
+
+			m.reset_mock()
+			global_search.web_search("&".join(f"a{i}" for i in range(50)))
+			self.assertLessEqual(m.call_count, 5)
+
+			m.reset_mock()
+			global_search.web_search("a" * 10**5, start=-5)
+			values = m.call_args.kwargs["values"]
+			self.assertEqual(values["start"], 0)
+			self.assertLessEqual(len(m.call_args.args[0]["mariadb"]), 2000)
+
+		rows = [frappe._dict(title=f"t{i}") for i in range(500)]
+		with patch.object(frappe.db, "multisql", return_value=rows):
+			self.assertLessEqual(len(global_search.web_search("a&b&c")), 100)
+
+	def test_settings_validate_rejects_core_doctype_row(self):
+		core_dt = "File"
+		self.assertEqual(frappe.get_meta(core_dt).module, "Core")
+
+		settings = frappe.get_single("Global Search Settings")
+		original_rows = [row.document_type for row in settings.allowed_in_global_search]
+
+		try:
+			settings.append("allowed_in_global_search", {"document_type": core_dt})
+			with self.assertRaises(frappe.ValidationError):
+				settings.save(ignore_permissions=True)
+		finally:
+			settings.reload()
+			settings.allowed_in_global_search = []
+			for dt in original_rows:
+				settings.append("allowed_in_global_search", {"document_type": dt})
+			settings.save(ignore_permissions=True)

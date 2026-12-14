@@ -1,4 +1,4 @@
-import Awesomplete from "awesomplete";
+import Awesomplete from "../../ui/awesomplete";
 
 frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui.form.ControlData {
 	static trigger_change_on_input_event = false;
@@ -32,7 +32,9 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 	get_input_value() {
 		if (this.$input) {
 			const label = this.$input.val();
-			const item = this._data?.find((i) => i.label == label);
+			const item =
+				this._data?.find((i) => i.value == this.value && i.label == label) ||
+				this._data?.find((i) => i.label == label);
 			return item ? item.value : label;
 		}
 	}
@@ -40,7 +42,7 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 	get_awesomplete_settings() {
 		var me = this;
 		return {
-			tabSelect: true,
+			tabSelect: false,
 			minChars: 0,
 			maxItems: this.df.max_items || 99,
 			autoFirst: true,
@@ -57,7 +59,8 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 				};
 			},
 			filter: function (item, input) {
-				let hay = item.label + item.value;
+				const d = this.get_item(item.value);
+				const hay = d.description ? d.label + d.description + d.value : d.label + d.value;
 				return Awesomplete.FILTER_CONTAINS(hay, input);
 			},
 			item: function (item) {
@@ -160,7 +163,7 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 
 		options = options.map((o) => {
 			if (typeof o !== "string") {
-				o.label = __(cstr(o.label));
+				o.label = __(cstr(o.label)) || cstr(o.value);
 				o.value = cstr(o.value);
 			}
 			return o;

@@ -44,8 +44,10 @@ export default class BulkOperations {
 			return;
 		}
 
+		const print_formats = frappe.meta.get_print_formats(this.doctype);
 		const dialog = new frappe.ui.Dialog({
 			title: __("Print Documents"),
+			sheet_on_mobile: true,
 			fields: [
 				{
 					fieldtype: "Select",
@@ -58,8 +60,8 @@ export default class BulkOperations {
 					fieldtype: "Select",
 					label: __("Print Format"),
 					fieldname: "print_sel",
-					options: frappe.meta.get_print_formats(this.doctype),
-					default: frappe.get_meta(this.doctype).default_print_format,
+					options: print_formats,
+					default: print_formats[0],
 				},
 				{
 					fieldtype: "Select",
@@ -94,9 +96,8 @@ export default class BulkOperations {
 
 		dialog.set_primary_action(__("Print"), (args) => {
 			if (!args) return;
-			const default_print_format = frappe.get_meta(this.doctype).default_print_format;
 			const with_letterhead = args.letter_sel == __("No Letterhead") ? 0 : 1;
-			const print_format = args.print_sel ? args.print_sel : default_print_format;
+			const print_format = args.print_sel || print_formats[0];
 			const json_string = JSON.stringify(valid_docs);
 			const letterhead = args.letter_sel;
 
@@ -127,6 +128,16 @@ export default class BulkOperations {
 						let task_id = response.message.task_id;
 						frappe.realtime.task_subscribe(task_id);
 						frappe.realtime.on(`task_complete:${task_id}`, (data) => {
+							frappe.realtime.task_unsubscribe(task_id);
+							frappe.realtime.off(`task_complete:${task_id}`);
+							if (data.error) {
+								frappe.msgprint({
+									title: __("Bulk PDF Export"),
+									message: data.error,
+									indicator: "red",
+								});
+								return;
+							}
 							frappe.msgprint({
 								title: __("Bulk PDF Export"),
 								message: __("Your PDF is ready for download"),
@@ -136,8 +147,6 @@ export default class BulkOperations {
 									args: data.file_url,
 								},
 							});
-							frappe.realtime.task_unsubscribe(task_id);
-							frappe.realtime.off(`task_complete:${task_id}`);
 						});
 					});
 			} else {
@@ -207,8 +216,20 @@ export default class BulkOperations {
 				},
 			})
 			.then((r) => {
+				// delete_items returns the undeleted names, or null when the job was enqueued.
+				// Only trust an explicit list — otherwise we would clear meta locals for
+				// documents that still exist (failed deletes) or were not deleted yet (async).
 				let failed = r.message;
-				if (!failed) failed = [];
+				if (!Array.isArray(failed)) {
+					if (done) done();
+					return;
+				}
+
+				for (const name of docnames) {
+					if (!failed.includes(name)) {
+						frappe.model.delete_from_locals(this.doctype, name);
+					}
+				}
 
 				if (failed.length && !r._server_messages) {
 					frappe.throw(
@@ -234,6 +255,7 @@ export default class BulkOperations {
 				callback: done,
 			});
 			assign_to.dialog.clear();
+			assign_to.dialog.sheet_on_mobile = true;
 			assign_to.dialog.show();
 		} else {
 			frappe.msgprint(__("Select records for assignment"));
@@ -268,7 +290,7 @@ export default class BulkOperations {
 					doctype: this.doctype,
 					docnames: docnames,
 				})
-				.then(() => done());
+				.then((r) => done(r.message));
 		}
 	}
 
@@ -284,6 +306,15 @@ export default class BulkOperations {
 				task_id: task_id,
 			})
 			.then((failed_docnames) => {
+				if (!failed_docnames || failed_docnames.length < docnames.length) {
+					frappe.utils.play_sound(action);
+				}
+				// nothing returned means the server enqueued the batch
+				const queued =
+					!failed_docnames ||
+					(action === "submit" && frappe.get_meta(this.doctype).queue_in_background);
+				if (done) done(queued);
+
 				if (failed_docnames?.length) {
 					const comma_separated_records = frappe.utils.comma_and(failed_docnames);
 					switch (action) {
@@ -297,10 +328,6 @@ export default class BulkOperations {
 							frappe.throw(__("Cannot {0} {1}.", [action, comma_separated_records]));
 					}
 				}
-				if (failed_docnames?.length < docnames.length) {
-					frappe.utils.play_sound(action);
-					if (done) done();
-				}
 			})
 			.finally(() => {
 				frappe.realtime.task_unsubscribe(task_id);
@@ -308,21 +335,29 @@ export default class BulkOperations {
 	}
 
 	edit(docnames, field_mappings, done) {
-		let field_options = Object.keys(field_mappings).sort(function (a, b) {
-			return __(cstr(field_mappings[a].label)).localeCompare(
-				cstr(__(field_mappings[b].label))
+		const field_options = Object.keys(field_mappings).sort(function (a, b) {
+			return field_mappings[a].translated_label.localeCompare(
+				field_mappings[b].translated_label
 			);
 		});
+		const field_autocomplete_options = field_options.map((key) => ({
+			label: field_mappings[key].translated_label,
+			value: key,
+		}));
 		const status_regex = /status/i;
 
-		const default_field = field_options.find((value) => status_regex.test(value));
+		const default_field =
+			field_options.find((value) => status_regex.test(value)) ||
+			field_options.find((value) => field_mappings[value]?.fieldtype === "Select");
 
 		const dialog = new frappe.ui.Dialog({
 			title: __("Bulk Edit"),
+			sheet_on_mobile: true,
 			fields: [
 				{
-					fieldtype: "Select",
-					options: field_options,
+					fieldtype: "Autocomplete",
+					options: field_autocomplete_options,
+					max_items: Infinity,
 					default: default_field,
 					label: __("Field"),
 					fieldname: "field",
@@ -379,7 +414,7 @@ export default class BulkOperations {
 								])
 							);
 						}
-						done();
+						done(!r.message);
 						dialog.hide();
 						frappe.show_alert(__("Updated successfully"));
 					});
@@ -391,12 +426,14 @@ export default class BulkOperations {
 		show_help_text();
 
 		function set_value_field(dialogObj) {
-			const new_df = Object.assign({}, field_mappings[dialogObj.get_value("field")]);
+			const field_value = dialogObj.get_value("field");
+			if (!field_value || !field_mappings[field_value]) return;
+			const new_df = Object.assign({}, field_mappings[field_value]);
 			/* if the field label has status in it and
 			if it has select fieldtype with no default value then
 			set a default value from the available option. */
 			if (
-				new_df.label.match(status_regex) &&
+				new_df.label?.match(status_regex) &&
 				new_df.fieldtype === "Select" &&
 				!new_df.default
 			) {
@@ -418,6 +455,8 @@ export default class BulkOperations {
 		}
 
 		function show_help_text() {
+			if (dialog.get_primary_btn().is(":focus, :active")) return;
+
 			let value = dialog.get_value("value");
 			if (value == null || value === "") {
 				dialog.set_df_property(
@@ -437,6 +476,7 @@ export default class BulkOperations {
 	add_tags(docnames, done) {
 		const dialog = new frappe.ui.Dialog({
 			title: __("Add Tags"),
+			sheet_on_mobile: true,
 			fields: [
 				{
 					fieldtype: "MultiSelectPills",
@@ -449,9 +489,8 @@ export default class BulkOperations {
 				},
 			],
 			primary_action_label: __("Add"),
-			primary_action: () => {
-				let args = dialog.get_values();
-				if (args && args.tags) {
+			primary_action: (args) => {
+				if (args.tags) {
 					dialog.set_message("Adding Tags...");
 
 					frappe.call({
@@ -476,7 +515,9 @@ export default class BulkOperations {
 		frappe.require("data_import_tools.bundle.js", () => {
 			const data_exporter = new frappe.data_import.DataExporter(
 				doctype,
-				"Insert New Records"
+				"Insert New Records",
+				"CSV",
+				true
 			);
 			data_exporter.dialog.set_value("export_records", "by_filter");
 			data_exporter.filter_group.add_filters_to_filter_group([

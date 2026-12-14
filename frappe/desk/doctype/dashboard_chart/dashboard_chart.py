@@ -1,15 +1,18 @@
 # Copyright (c) 2019, Frappe Technologies and contributors
 # License: MIT. See LICENSE
 
-import datetime
 import json
+from datetime import datetime
+from typing import Any
 
 import frappe
 from frappe import _
-from frappe.boot import get_allowed_report_names
+from frappe.desk.desk_views import DeskViews
 from frappe.model.document import Document
 from frappe.model.naming import append_number_if_name_exists
 from frappe.modules.export_file import export_to_files
+from frappe.permissions import get_cached_doctypes_with_read, get_doctypes_with_read
+from frappe.query_builder.functions import Date, UnixTimestamp
 from frappe.utils import cint, flt, get_datetime, getdate, has_common, now_datetime, nowdate
 from frappe.utils.dashboard import cache_source
 from frappe.utils.data import format_date
@@ -38,9 +41,9 @@ def get_permission_query_conditions(user):
 	module_condition = False
 
 	allowed_doctypes = [frappe.db.escape(doctype) for doctype in frappe.permissions.get_doctypes_with_read()]
-	allowed_reports = [frappe.db.escape(report) for report in get_allowed_report_names()]
+	allowed_reports = [frappe.db.escape(report) for report in DeskViews.get_allowed_report_names(user=user)]
 	allowed_modules = [
-		frappe.db.escape(module.get("module_name")) for module in get_modules_from_all_apps_for_user()
+		frappe.db.escape(module.get("module_name")) for module in get_modules_from_all_apps_for_user(user)
 	]
 
 	if allowed_doctypes:
@@ -76,11 +79,10 @@ def has_permission(doc, ptype, user):
 		if has_common(roles, allowed):
 			return True
 	elif doc.chart_type == "Report":
-		if doc.report_name in get_allowed_report_names():
+		if doc.report_name in DeskViews.get_cached_allowed_report_names(user):
 			return True
 	else:
-		allowed_doctypes = frappe.permissions.get_doctypes_with_read()
-		if doc.document_type in allowed_doctypes:
+		if doc.document_type in get_cached_doctypes_with_read(user):
 			return True
 
 	return False
@@ -89,16 +91,16 @@ def has_permission(doc, ptype, user):
 @frappe.whitelist()
 @cache_source
 def get(
-	chart_name=None,
-	chart=None,
-	no_cache=None,
-	filters=None,
-	from_date=None,
-	to_date=None,
-	timespan=None,
-	time_interval=None,
-	heatmap_year=None,
-	refresh=None,
+	chart_name: str | None = None,
+	chart: str | dict[str, Any] | None = None,
+	no_cache: bool | int | None = None,
+	filters: str | list | dict[str, Any] | None = None,
+	from_date: str | datetime | None = None,
+	to_date: str | datetime | None = None,
+	timespan: str | None = None,
+	time_interval: str | None = None,
+	heatmap_year: str | int | None = None,
+	refresh: bool | int | None = None,
 ):
 	if chart_name:
 		chart: DashboardChart = frappe.get_doc("Dashboard Chart", chart_name)
@@ -139,7 +141,7 @@ def get(
 
 
 @frappe.whitelist()
-def create_dashboard_chart(args):
+def create_dashboard_chart(args: str | dict[str, Any]):
 	args = frappe.parse_json(args)
 	doc = frappe.new_doc("Dashboard Chart")
 
@@ -156,7 +158,7 @@ def create_dashboard_chart(args):
 
 
 @frappe.whitelist()
-def create_report_chart(args):
+def create_report_chart(args: str | dict[str, Any]):
 	doc = create_dashboard_chart(args)
 	args = frappe.parse_json(args)
 	args.chart_name = doc.chart_name
@@ -165,7 +167,7 @@ def create_report_chart(args):
 
 
 @frappe.whitelist()
-def add_chart_to_dashboard(args):
+def add_chart_to_dashboard(args: str | dict[str, Any]):
 	args = frappe.parse_json(args)
 
 	dashboard = frappe.get_doc("Dashboard", args.dashboard)
@@ -218,7 +220,9 @@ def get_chart_config(chart, filters, timespan, timegrain, from_date, to_date):
 			else get_period(r[0], timegrain)
 			for r in result
 		],
-		"datasets": [{"name": chart.name, "values": [r[1] for r in result]}],
+		# each period's first day, so a chart can place it on a time axis
+		"dates": [str(get_period_beginning(r[0], timegrain)) for r in result],
+		"datasets": [{"name": _(chart.name), "values": [r[1] for r in result]}],
 	}
 
 
@@ -228,31 +232,19 @@ def get_heatmap_chart_config(chart, filters, heatmap_year):
 	doctype = chart.document_type
 	datefield = chart.based_on
 	year = cint(heatmap_year) if heatmap_year else getdate(nowdate()).year
-	year_start_date = datetime.date(year, 1, 1).strftime("%Y-%m-%d")
-	next_year_start_date = datetime.date(year + 1, 1, 1).strftime("%Y-%m-%d")
 
-	filters.append([doctype, datefield, ">", f"{year_start_date}"])
-	filters.append([doctype, datefield, "<", f"{next_year_start_date}"])
+	filters.append([doctype, datefield, ">", f"{year}-01-01"])
+	filters.append([doctype, datefield, "<", f"{year + 1}-01-01"])
 
-	if frappe.db.db_type == "mariadb":
-		timestamp_field = f"unix_timestamp({datefield})"
-	else:
-		timestamp_field = f"extract(epoch from timestamp {datefield})"
-
-	data = dict(
-		frappe.get_all(
-			doctype,
-			fields=[
-				timestamp_field,
-				{aggregate_function: value_field},
-			],
-			filters=filters,
-			group_by=f"date({datefield})",
-			as_list=1,
-			order_by=f"{datefield} asc",
-			ignore_ifnull=True,
-		)
+	day_timestamp = UnixTimestamp(Date(frappe.qb.DocType(doctype)[datefield]))
+	# grouped on the query itself: get_all on this branch takes neither a function nor a column
+	# position in group_by
+	query = frappe.qb.get_query(
+		doctype,
+		fields=[day_timestamp, {aggregate_function: value_field}],
+		filters=filters,
 	)
+	data = dict(query.groupby(day_timestamp).orderby(day_timestamp).run(as_list=True))
 
 	return {
 		"labels": [],
@@ -284,15 +276,17 @@ def get_group_by_chart_config(chart, filters) -> dict | None:
 	)  # get info about @group_by_field
 
 	if data and group_by_field_field.fieldtype == "Link":  # if @group_by_field is link
-		title_field = frappe.get_meta(group_by_field_field.options)  # get title field
-		if title_field.title_field:  # if has title_field
-			for item in data:  # replace chart labels from name to title value
-				item.name = frappe.get_value(group_by_field_field.options, item.name, title_field.title_field)
+		meta = frappe.get_meta(group_by_field_field.options)  # get title field
+		for item in data:  # replace chart labels from name to title value
+			if meta.title_field:
+				item.name = frappe.get_value(group_by_field_field.options, item.name, meta.title_field)
+			elif meta.translated_doctype:
+				item.name = _(item.get("name", "Not Specified"))
 
 	if data:
 		return {
-			"labels": [item.get("name", "Not Specified") for item in data],
-			"datasets": [{"name": chart.name, "values": [item["count"] for item in data]}],
+			"labels": [item.name for item in data],
+			"datasets": [{"name": _(chart.name), "values": [item["count"] for item in data]}],
 		}
 	return None
 
@@ -326,7 +320,9 @@ def get_result(data, timegrain, from_date, to_date, chart_type):
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
-def get_charts_for_user(doctype, txt, searchfield, start, page_len, filters):
+def get_charts_for_user(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: str | list | dict[str, Any]
+):
 	or_filters = {"owner": frappe.session.user, "is_public": 1}
 	return frappe.db.get_list(
 		"Dashboard Chart", fields=["name"], filters=filters, or_filters=or_filters, as_list=1
@@ -353,6 +349,7 @@ class DashboardChart(Document):
 		custom_options: DF.Code | None
 		document_type: DF.Link | None
 		dynamic_filters_json: DF.Code | None
+		empty_state_message: DF.SmallText | None
 		filters_json: DF.Code
 		from_date: DF.Date | None
 		group_by_based_on: DF.Literal[None]
@@ -366,6 +363,7 @@ class DashboardChart(Document):
 		parent_document_type: DF.Link | None
 		report_name: DF.Link | None
 		roles: DF.Table[HasRole]
+		show_values_over_chart: DF.Check
 		source: DF.Link | None
 		time_interval: DF.Literal["Yearly", "Quarterly", "Monthly", "Weekly", "Daily"]
 		timeseries: DF.Check
@@ -411,6 +409,8 @@ class DashboardChart(Document):
 		else:
 			if not self.based_on:
 				frappe.throw(_("Time series based on is required to create a dashboard chart"))
+			if self.chart_type in ["Sum", "Average"] and not self.value_based_on:
+				frappe.throw(_("Value Based On field is required to create a dashboard chart"))
 
 	def check_document_type(self):
 		if frappe.get_meta(self.document_type).issingle:
@@ -421,7 +421,7 @@ class DashboardChart(Document):
 			try:
 				json.loads(self.custom_options)
 			except ValueError as error:
-				frappe.throw(_("Invalid json added in the custom options: {0}").format(error))
+				frappe.throw(_("Invalid json added in the custom options: {0}").format(str(error)))
 
 
 @frappe.whitelist()
